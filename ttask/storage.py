@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any
 from datetime import datetime
 
-from .models import Task, TASK_STATUS_TODO, TASK_STATUS_DONE, TASK_STATUS_BLOCKED, TASK_STATUS_IN_PROGRESS
+from .models import (
+    Task, TASK_STATUS_TODO, TASK_STATUS_DONE, TASK_STATUS_BLOCKED,
+    TASK_STATUS_IN_PROGRESS, ACTION_CREATE, ACTION_SYNCED_FROM, HistoryEntry,
+)
 
 
 class TaskStore:
@@ -30,15 +33,21 @@ class TaskStore:
     def save(self):
         self.tasks_file.parent.mkdir(parents=True, exist_ok=True)
         data = {
-            "version": 1,
+            "version": 2,
             "updated_at": datetime.now().isoformat(),
             "tasks": [t.to_dict() for t in self._tasks.values()],
         }
         with open(self.tasks_file, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
-    def add_task(self, task: Task) -> Task:
+    def add_task(self, task: Task, record_create: bool = True) -> Task:
         self._ensure_loaded()
+        if record_create and not any(h.action == ACTION_CREATE for h in task.history):
+            task.add_history(
+                ACTION_CREATE,
+                actor=task.created_by or task.updated_by or "unknown",
+                note="任务创建",
+            )
         self._tasks[task.id] = task
         self.save()
         return task
@@ -62,15 +71,17 @@ class TaskStore:
     def update_task(self, task: Task) -> Optional[Task]:
         self._ensure_loaded()
         if task.id in self._tasks:
-            task.touch()
             self._tasks[task.id] = task
             self.save()
             return task
         return None
 
-    def delete_task(self, task_id: str) -> bool:
+    def delete_task(self, task_id: str, actor: Optional[str] = None) -> bool:
         self._ensure_loaded()
         if task_id in self._tasks:
+            task = self._tasks[task_id]
+            if actor:
+                task.add_history("delete", actor=actor, note="任务删除")
             del self._tasks[task_id]
             self.save()
             return True
@@ -94,12 +105,20 @@ class TaskStore:
             tasks = [t for t in tasks if t.status == status]
 
         if mine_only and current_user:
-            tasks = [t for t in tasks if t.assignee == current_user or t.created_by == current_user]
+            tasks = [t for t in tasks
+                     if t.assignee == current_user
+                     or t.created_by == current_user
+                     or t.updated_by == current_user]
         elif assignee:
             tasks = [t for t in tasks if t.assignee == assignee]
 
-        tasks.sort(key=lambda t: (t.status != TASK_STATUS_BLOCKED, t.status != TASK_STATUS_TODO,
-                                  t.status != TASK_STATUS_IN_PROGRESS, t.due_date or "9999-99-99"))
+        tasks.sort(key=lambda t: (
+            t.status != TASK_STATUS_BLOCKED,
+            t.status != TASK_STATUS_TODO,
+            t.status != TASK_STATUS_IN_PROGRESS,
+            t.status != TASK_STATUS_DONE,
+            t.due_date or "9999-99-99",
+        ))
         return tasks
 
     def list_projects(self) -> List[str]:
@@ -133,9 +152,22 @@ class TaskStore:
 
     def get_active_tasks(self) -> List[Task]:
         self._ensure_loaded()
-        return [t for t in self._tasks.values() if t.status in (TASK_STATUS_TODO, TASK_STATUS_IN_PROGRESS, TASK_STATUS_BLOCKED)]
+        return [t for t in self._tasks.values()
+                if t.status in (TASK_STATUS_TODO, TASK_STATUS_IN_PROGRESS, TASK_STATUS_BLOCKED)]
 
-    def merge_tasks(self, remote_tasks: List[Task]) -> Dict[str, Any]:
+    @staticmethod
+    def _merge_histories(local: List[HistoryEntry], remote: List[HistoryEntry]) -> List[HistoryEntry]:
+        seen = set()
+        merged: List[HistoryEntry] = []
+        for h in list(local) + list(remote):
+            key = (h.action, h.actor, h.timestamp)
+            if key not in seen:
+                seen.add(key)
+                merged.append(h)
+        merged.sort(key=lambda x: x.timestamp or "")
+        return merged
+
+    def merge_tasks(self, remote_tasks: List[Task], source_user: Optional[str] = None) -> Dict[str, Any]:
         self._ensure_loaded()
         added = 0
         updated = 0
@@ -144,18 +176,41 @@ class TaskStore:
         for remote in remote_tasks:
             local = self._tasks.get(remote.id)
             if not local:
+                if source_user:
+                    remote.add_history(
+                        ACTION_SYNCED_FROM,
+                        actor=source_user,
+                        note=f"从 {source_user} 同步创建",
+                    )
                 self._tasks[remote.id] = remote
                 added += 1
             else:
                 remote_time = remote.updated_at
                 local_time = local.updated_at
                 if remote_time and remote_time > local_time:
+                    merged_hist = self._merge_histories(local.history, remote.history)
+                    if source_user and not any(
+                        h.action == ACTION_SYNCED_FROM and h.actor == source_user
+                        for h in merged_hist
+                    ):
+                        merged_hist.append(HistoryEntry(
+                            action=ACTION_SYNCED_FROM,
+                            actor=source_user,
+                            note=f"从 {source_user} 同步更新 (winner: {remote.updated_by or 'remote'})",
+                        ))
+                    remote.history = merged_hist
                     self._tasks[remote.id] = remote
                     updated += 1
                 elif remote_time and remote_time == local_time:
                     pass
                 else:
                     conflicts += 1
+                    if source_user:
+                        local.add_history(
+                            ACTION_SYNCED_FROM,
+                            actor=source_user,
+                            note=f"从 {source_user} 收到更新，但本地更新，保留本地 (remote 由 {remote.updated_by or 'unknown'} 更新)",
+                        )
 
         if added + updated > 0:
             self.save()
